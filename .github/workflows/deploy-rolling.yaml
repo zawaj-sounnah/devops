@@ -1,0 +1,87 @@
+# Met à jour un service docker compose sur un serveur, sans coupure.
+# Workflow partagé, utilisable pour le staging comme pour la production.
+on:
+  workflow_call:
+    inputs:
+      service:
+        required: true
+        description: "(mandatory) docker compose service name"
+        type: string
+      project_dir:
+        required: true
+        description: "(mandatory) Folder of docker-compose.yaml on the server"
+        type: string
+      strategy:
+        required: false
+        description: "(optional) rolling | stop-first"
+        type: string
+        default: rolling
+      devops_ref:
+        required: false
+        description: "(optional) devops ref providing scripts/rolling-deploy.sh"
+        type: string
+        default: main
+    secrets:
+      registry:
+        required: true
+      aws_access_key_id:
+        required: true
+      aws_secret_access_key:
+        required: true
+      aws_default_region:
+        required: true
+      ssh_host:
+        required: true
+      ssh_user:
+        required: true
+      ssh_key:
+        required: true
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.service }} (${{ inputs.strategy }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: zawaj-sounnah/devops
+          ref: ${{ inputs.devops_ref }}
+
+      - name: Setup SSH key
+        env:
+          SSH_KEY: ${{ secrets.ssh_key }}
+          SSH_HOST: ${{ secrets.ssh_host }}
+          SSH_USER: ${{ secrets.ssh_user }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat >> ~/.ssh/config <<CONF
+          Host target
+            HostName $SSH_HOST
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking no
+            UserKnownHostsFile /dev/null
+            ServerAliveInterval 30
+          CONF
+          chmod 600 ~/.ssh/config
+
+      - name: Login to Amazon ECR on the server
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.aws_access_key_id }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.aws_secret_access_key }}
+          AWS_DEFAULT_REGION: ${{ secrets.aws_default_region }}
+          REGISTRY: ${{ secrets.registry }}
+        run: |
+          set -o pipefail
+          aws ecr get-login-password | ssh target "docker login --username AWS --password-stdin '$REGISTRY'"
+
+      - name: Deploy
+        env:
+          SERVICE: ${{ inputs.service }}
+          STRATEGY: ${{ inputs.strategy }}
+          PROJECT_DIR: ${{ inputs.project_dir }}
+        run: |
+          ssh target "bash -s -- '$SERVICE' --strategy '$STRATEGY' --project-dir '$PROJECT_DIR'" < scripts/rolling-deploy.sh
