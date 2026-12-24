@@ -1,0 +1,92 @@
+# Réglages nécessaires aux déploiements sans coupure (scripts/rolling-deploy.sh).
+# À placer à côté du docker-compose.yaml du serveur : compose le fusionne tout seul.
+#
+# - container_name retiré : deux instances doivent pouvoir coexister. (À écrire dans
+#   chaque service : compose ignore !reset s'il vient d'une ancre.)
+# - healthcheck : Traefik n'envoie du trafic qu'aux conteneurs « healthy ». La présence
+#   de /tmp/drain le fait échouer volontairement, pour vider l'instance avant l'arrêt.
+# - init : node n'est plus le PID 1, l'arrêt propre (SIGTERM) aboutit.
+#
+# payment garde son container_name EXPRÈS : ses tâches planifiées (débit des cartes à
+# l'heure pile, outbox) n'ont pas de verrou partagé. Deux instances simultanées
+# pourraient débiter deux fois un membre -> stratégie stop-first.
+
+x-rolling: &rolling
+  init: true
+  stop_grace_period: 30s
+
+x-health-timing: &health-timing
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 300s
+  start_interval: 2s
+
+x-health-http: &health-http
+  <<: *health-timing
+  test: ["CMD-SHELL", "test ! -f /tmp/drain && wget -q -T 4 -O /dev/null http://127.0.0.1:3000/health"]
+
+services:
+  traefik:
+    labels:
+      # La vérification des tokens passe par Traefik lui-même (entrée interne :83, non
+      # publiée), qui ne vise que des instances saines. L'adresse directe
+      # authentification-zawaj désignerait aussi celles qui démarrent ou s'arrêtent.
+      - "traefik.http.middlewares.auth-forward.forwardauth.address=http://127.0.0.1:83/api/v1/auth/authenticate"
+
+  authentification:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck: *health-http
+    labels:
+      - "traefik.http.routers.auth-internal.rule=Path(`/api/v1/auth/authenticate`)"
+      - "traefik.http.routers.auth-internal.entrypoints=internal"
+      - "traefik.http.routers.auth-internal.service=auth-service"
+
+  profile:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck: *health-http
+
+  chat:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck: *health-http
+
+  notification:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck: *health-http
+
+  parameters:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck: *health-http
+
+  payment:
+    init: true
+    stop_grace_period: 30s
+    healthcheck: *health-http
+
+  # Pas de route /health : on vérifie que le port répond.
+  realtime-gateway:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck:
+      <<: *health-timing
+      test: ["CMD-SHELL", "test ! -f /tmp/drain && nc -z -w 3 127.0.0.1 3000"]
+
+  mouqabala:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck:
+      <<: *health-timing
+      test: ["CMD-SHELL", "test ! -f /tmp/drain && nc -z -w 3 127.0.0.1 10007"]
+
+  # Pas de port HTTP : on vérifie la connexion à Kafka.
+  content-query:
+    <<: *rolling
+    container_name: !reset null
+    healthcheck:
+      <<: *health-timing
+      test: ["CMD-SHELL", "test ! -f /tmp/drain && netstat -tn | grep -q ':29092 .*ESTABLISHED'"]
